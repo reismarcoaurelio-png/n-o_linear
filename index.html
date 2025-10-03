@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<title>Simplex KKT - Interativo</title>
+<style>
+body { font-family: Arial, sans-serif; padding:20px; background:#f7f9fb; }
+table { border-collapse: collapse; margin-top:10px; }
+th, td { border:1px solid #999; padding:5px; text-align:center; }
+th { background:#eee; }
+input { width:80px; text-align:center; }
+button { padding:6px 10px; margin:5px; }
+.status { margin-top:10px; padding:8px; border-radius:5px; }
+.ok { background:#dcfce7; color:#065f46; }
+.error { background:#fee2e2; color:#9b1c1c; }
+</style>
+</head>
+<body>
+
+<h1>Simplex KKT - Quadrático Interativo</h1>
+
+<label>Nome do aluno: <input id="studentName" type="text"></label><br><br>
+
+<p>Digite o problema:</p>
+Função objetivo: <input id="objFunc" value="-x1^2 + 6x1 -2x2^2 + 8x2" size="40"><br><br>
+Restrições:<br>
+<textarea id="constraints" rows="4" cols="50">2x1 + 4x2 <= 8
+x1 >= 0
+x2 >= 0</textarea><br><br>
+
+<button id="start">Iniciar Iterações</button>
+<div id="iterationsArea"></div>
+<div class="status" id="feedback">Preencha o problema e clique em "Iniciar Iterações".</div>
+<button id="finalize" style="display:none;">Finalizar e Gerar Relatório</button>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script>
+// --- Variáveis globais ---
+let varNames = [];   // lista de variáveis
+let autoIterations = [];
+let currentIter = 0;
+let base = [];
+let A = [];
+let b = [];
+let studentName = "";
+
+// --- Função para identificar variáveis x1,x2,...
+function detectVariables(objFunc, constraints){
+  const all = (objFunc + " " + constraints).match(/x\d+/g);
+  return [...new Set(all)].sort((a,b)=>parseInt(a.slice(1))-parseInt(b.slice(1)));
+}
+
+// --- Parse de restrição tipo "2x1+4x2 <= 8"
+function parseConstraint(str, xVars){
+  const match = str.match(/(.*)(<=|>=|=)(.*)/);
+  if(!match) return null;
+  const lhs = match[1].replace(/\s+/g,"");
+  const op = match[2];
+  const rhs = parseFloat(match[3]);
+
+  const coefs = xVars.map(v=>{
+    const regex = new RegExp("([+-]?[0-9]*\\*?)?"+v);
+    const m = lhs.match(regex);
+    if(m){
+      let coef = m[1] ? m[1].replace("*","") : "1";
+      if(coef==="+"||coef==="") coef="1";
+      if(coef==="-") coef="-1";
+      return parseFloat(coef);
+    }
+    return 0;
+  });
+
+  return {coefs,op,rhs};
+}
+
+// --- Montar matriz A e base inicial ---
+function buildInitialTableau(objFunc, constraintsText){
+  const xVars = detectVariables(objFunc, constraintsText);
+  let rows = [];
+  let bs = [];
+  let baseVars = [];
+  let allVars = [...xVars];
+
+  const constraints = constraintsText.split("\n").map(s=>s.trim()).filter(s=>s);
+  let slackCount=0, dualCount=0;
+
+  constraints.forEach((c,idx)=>{
+    const parsed = parseConstraint(c, xVars);
+    if(!parsed) return;
+    let row = [...parsed.coefs];
+    // adicionar folga se for <=
+    if(parsed.op==="<="){
+      slackCount++;
+      allVars.push("x"+(xVars.length+slackCount));
+      row = [...row, ...Array(slackCount-1).fill(0), 1]; // só a nova folga
+      baseVars.push("x"+(xVars.length+slackCount));
+    }
+    // adicionar dual
+    dualCount++;
+    allVars.push("y"+dualCount);
+    row = [...row, ...Array(dualCount-1).fill(0), -parsed.rhs]; // dual com -b
+    baseVars.push("y"+dualCount);
+
+    bs.push(parsed.rhs);
+    rows.push(row);
+  });
+
+  return {A:rows, b:bs, base:baseVars, varNames:allVars};
+}
+
+// --- Guardar iteração ---
+function saveAutoIteration(){
+  autoIterations.push({
+    base:[...base],
+    A:A.map(r=>[...r]),
+    b:[...b]
+  });
+}
+
+// --- Funções Simplex (mesmas do seu código) ---
+function pivot(row,col){
+  const pivotVal = A[row][col];
+  for(let j=0;j<A[row].length;j++) A[row][j]/=pivotVal;
+  b[row]/=pivotVal;
+  for(let i=0;i<A.length;i++){
+    if(i===row) continue;
+    const factor = A[i][col];
+    for(let j=0;j<A[i].length;j++) A[i][j]-=factor*A[row][j];
+    b[i]-=factor*b[row];
+  }
+  base[row]=varNames[col];
+  saveAutoIteration();
+}
+
+function enteringVar(){
+  let minVal=0,row=-1;
+  for(let i=0;i<b.length;i++){
+    if(b[i]<minVal){minVal=b[i]; row=i;}
+  }
+  if(row===-1) return null;
+  const leaveVar=base[row];
+  const enterVar=leaveVar.startsWith('x')?'y'+leaveVar.slice(1):'x'+leaveVar.slice(1);
+  const col=varNames.indexOf(enterVar);
+  return {row,col};
+}
+function isOptimal(){return b.every(v=>v>=0);}
+
+// --- Resolver automático (gera as iterações corretas) ---
+function solveAutomatic(){
+  autoIterations=[];
+  saveAutoIteration();
+  while(!isOptimal()){
+    const pv=enteringVar();
+    if(!pv) break;
+    pivot(pv.row,pv.col);
+  }
+}
+
+// --- Mostrar iteração para aluno preencher ---
+function renderStudentIteration(iterIdx){
+  const area=document.getElementById('iterationsArea');
+  area.innerHTML=`<h3>Iteração ${iterIdx+1}</h3>`;
+  const tbl=document.createElement('table');
+  const trh=document.createElement('tr');
+  trh.innerHTML='<th>Base</th>'+varNames.map(v=>`<th>${v}</th>`).join('')+'<th>b</th>';
+  tbl.appendChild(trh);
+  const n=autoIterations[0].base.length;
+  for(let r=0;r<n;r++){
+    const tr=document.createElement('tr');
+    tr.innerHTML=`<td><input type="text" id="base_${r}"></td>`+
+      varNames.map((v,j)=>`<td><input type="text" id="cell_${r}_${j}"></td>`).join('')+
+      `<td><input type="text" id="b_${r}"></td>`;
+    tbl.appendChild(tr);
+  }
+  area.appendChild(tbl);
+
+  const btnCheck=document.createElement('button');
+  btnCheck.innerText='Verificar Iteração';
+  btnCheck.onclick=()=>{
+    const correct=checkIteration(iterIdx);
+    const fb=document.getElementById('feedback');
+    if(correct){
+      fb.innerText='✅ Iteração correta! Clique em "Próxima Iteração".';
+      fb.className='status ok';
+      document.getElementById('nextIterBtn').style.display='inline-block';
+    } else {
+      fb.innerText='❌ Iteração incorreta, revise.';
+      fb.className='status error';
+    }
+  };
+  area.appendChild(btnCheck);
+
+  const nextBtn=document.createElement('button');
+  nextBtn.id='nextIterBtn';
+  nextBtn.innerText='Próxima Iteração';
+  nextBtn.style.display='none';
+  nextBtn.onclick=()=>{
+    currentIter++;
+    if(currentIter<autoIterations.length){
+      renderStudentIteration(currentIter);
+      document.getElementById('nextIterBtn').style.display='none';
+    } else {
+      document.getElementById('finalize').style.display='inline-block';
+      const fb=document.getElementById('feedback');
+      fb.innerText='✅ Todas as iterações completas!';
+      fb.className='status ok';
+    }
+  };
+  area.appendChild(nextBtn);
+}
+
+// --- Verificação do aluno ---
+function checkIteration(iterIdx){
+  let correct=true;
+  const it=autoIterations[iterIdx];
+  for(let r=0;r<it.base.length;r++){
+    if(document.getElementById(`base_${r}`).value.trim()!==it.base[r]) correct=false;
+    for(let j=0;j<varNames.length;j++){
+      let val=document.getElementById(`cell_${r}_${j}`).value.trim();
+      if(val.includes('/')){
+        const frac=val.split('/');
+        val=parseFloat(frac[0])/parseFloat(frac[1]);
+      } else val=parseFloat(val);
+      if(Math.abs(val-it.A[r][j])>1e-4) correct=false;
+    }
+    let bv=document.getElementById(`b_${r}`).value.trim();
+    if(bv.includes('/')){
+      const frac=bv.split('/');
+      bv=parseFloat(frac[0])/parseFloat(frac[1]);
+    } else bv=parseFloat(bv);
+    if(Math.abs(bv-it.b[r])>1e-4) correct=false;
+  }
+  return correct;
+}
+
+// --- PDF ---
+function generatePDF(){
+  const { jsPDF }=window.jspdf;
+  const doc=new jsPDF();
+  doc.text(`Relatório do Aluno: ${studentName}`,10,10);
+  doc.text('Problema digitado:',10,20);
+  doc.text(document.getElementById('objFunc').value,10,30);
+  doc.text(document.getElementById('constraints').value,10,40);
+  autoIterations.forEach((it,i)=>{
+    doc.text(`Iteração ${i+1}: Base = ${it.base.join(', ')}`,10,60+i*10);
+  });
+  doc.save(`${studentName}_KKT.pdf`);
+}
+
+// --- Eventos ---
+document.getElementById('start').addEventListener('click',()=>{
+  studentName=document.getElementById('studentName').value.trim()||'Aluno';
+  const objFunc=document.getElementById('objFunc').value;
+  const constraints=document.getElementById('constraints').value;
+
+  const res=buildInitialTableau(objFunc,constraints);
+  A=res.A; b=res.b; base=res.base; varNames=res.varNames;
+
+  solveAutomatic();
+  currentIter=0;
+  document.getElementById('iterationsArea').innerHTML='';
+  renderStudentIteration(currentIter);
+});
+
+document.getElementById('finalize').addEventListener('click',generatePDF);
+</script>
+</body>
+</html>
